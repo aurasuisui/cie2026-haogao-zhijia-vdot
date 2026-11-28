@@ -1,0 +1,9 @@
+# 构建产物与工具缓存（不提交）
+build/
+out/
+
+# Scala / Metals / VSCode 本地状态
+.metals/
+.scala-build/
+.bloop/
+.vscode/

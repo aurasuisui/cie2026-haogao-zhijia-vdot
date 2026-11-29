@@ -212,6 +212,45 @@ private val outVdotRes = RegEnable(Cat(vdot.io.out.reverse.map(_.asUInt)), io.in
 - 不改 `VIntFixpAlu64b` 内部对未知 opcode 的处理（`vdot` 的 33 号操作码仍会流进 ALU，但结果被 `Mux` 丢弃）；
 - 因此 `vadd/vsub/vmul/...` 的行为与改动前**逐位一致**，回归测试只需确认原有测试仍通过。
 
+#### 3.6.1 一处自查出来的非法判据缺陷（已修）
+
+`vdot` 的非法判据最初写成：
+
+```scala
+io.out.bits.ctrl.exceptionVec.get(ExceptionNO.illegalInstr) :=
+  (mgu.io.out.illegal || outIsVdotIllegal) && !outVstartGeVl
+```
+
+这行在 `vtype` 非法时**无法报出异常**。原因是规范要求：写入非法 `vtype` 时置 `vill=1` 并**同时把 `vl` 清 0**；于是 `outVstartGeVl = (outVstart >= outVl)` 在 `vstart = vl = 0` 时恒为真，`&& !outVstartGeVl` 把 `outIsVdotIllegal` 整个屏蔽掉，指令静默执行。
+
+这个缺陷不是靠读代码发现的，是靠三个测试递进逼出来的：
+
+| 测试 | 暴露了什么 |
+|---|---|
+| `sw/cie-vdot-n7-probe` | 同一条非法 `vtype` 下，标准指令 `vadd.vv` **正确 trap**、`vdot.vv` **不 trap** —— 把问题从「香山不支持」收窄到「新增指令的判据」。NEMU 参考模型在同条件下 trap，进一步确证。 |
+| `sw/cie-vdot-n7-illegal-matrix` | 把 `vsew × vlmul` 铺成 28 格，另外两路构造 `vill=1`。修复前 36 checks 里 8 fails，且失败格恰好是「`vtype` 非法」这一类。 |
+| `sw/cie-vdot-n8-fuzz` | 200 组随机配置，用来确认修复**没有波及合法路径**。 |
+
+修复只动了那一行的括号：
+
+```scala
+io.out.bits.ctrl.exceptionVec.get(ExceptionNO.illegalInstr) :=
+  (mgu.io.out.illegal && !outVstartGeVl) || outIsVdotIllegal
+```
+
+即把 `outIsVdotIllegal` 移出 `!outVstartGeVl` 的守卫，而 `mgu` 那一项原样保留 —— 后者的守卫是上游对所有向量 ALU 指令「没有元素可做就不报」的既有语义，动它会波及全部指令；而 `vdot` 的非法条件只取决于 `vtype`，与 `vl` 无关，本就不该受该守卫约束。
+
+修复后的验证（全部为实测）：
+
+| 测试 | 修复前 | 修复后 |
+|---|---|---|
+| `n7-probe` 的 `[2]` 行（vdot 在 vill=1） | `traps=0` | **`traps=1 mcause=2`** |
+| `n7-illegal-matrix` | 36 checks / **8 fails** | **36 checks / 0 fails**，GOOD TRAP |
+| `n8-fuzz` | 1208 / 0 | **1208 / 0**，覆盖计数逐项不变 |
+| `cie-vdot` 与 `n1`–`n6`（8 程序回归） | 全绿 | **全绿，checks 数逐项不变**（含 `n5-vstart` 的 1300） |
+
+其中 `n5-vstart`（1300 checks，专测 `vstart >= vl` 的合法路径）保持 0 fails，是「守卫作用范围没有被扩大」的直接证据。
+
 ### 3.7 实现代价（sky130 实测）
 
 评审会问「这条指令值不值」。本节不再给估算，给的是**门级综合后的实测值**；口径、脚本与三条复现坑写在仓库 `scripts/ppa/README.md`，这里只留数据与读法。

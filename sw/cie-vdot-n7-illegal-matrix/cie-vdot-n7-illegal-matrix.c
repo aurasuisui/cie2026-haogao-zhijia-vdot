@@ -175,15 +175,31 @@ static int vill_of(unsigned long vt)       { return (int)((vt >> 63) & 1u); }
 static unsigned vsew_of(unsigned long vt)  { return (unsigned)((vt >> 3) & 0x7u); }
 static unsigned vlmul_of(unsigned long vt) { return (unsigned)(vt & 0x7u); }
 
-/* VLMAX = LMUL * VLEN / SEW。
- * 两张表都按 vtype 的 3 位二进制编码索引 (000=m1 001=m2 010=m4 011=m8 101=mf8 110=mf4 111=mf2),
- * 不是按 LMUL 从小到大排 —— 这是最容易抄错的地方, 抄错只会让本程序的自检误报。 */
+/* vtype 的两个字段, 都按 3 位二进制编码索引:
+ *   vsew:  000=e8 001=e16 010=e32 011=e64 1xx=保留
+ *   vlmul: 000=m1 001=m2 010=m4 011=m8 100=保留 101=mf8 110=mf4 111=mf2
+ * 注意 vlmul 不是按 LMUL 从小到大排 —— 这是最容易抄错的地方。 */
+static const unsigned SEW_BITS[8] = { 8, 16, 32, 64, 0, 0, 0, 0 };   /* SEW, bit */
+static const unsigned LMUL_X8[8]  = { 8, 16, 32, 64, 0, 1, 2, 4 };   /* LMUL*8 */
+
+/* 香山 ELEN = 64, SEWMIN = 8。
+ * 规范 (v-spec.adoc:325) 只要求实现支持 SEW in [SEWMIN, LMUL*ELEN];
+ * 超出这个区间的组合是 reserved, 规范明确允许实现置 vill (v-spec.adoc:330-333)。
+ * 本函数判断某个 (vsew, vlmul) 是否落在实现必须支持的区间之外。 */
+static int sew_lmul_unsupported(unsigned bin_sew, unsigned bin_lmul)
+{
+  const unsigned elen = 64u;
+  if (SEW_BITS[bin_sew] == 0 || LMUL_X8[bin_lmul] == 0) return 0;   /* 保留编码, 另由 enc 自检处理 */
+  /* 判据 SEW > LMUL*ELEN, 交叉相乘写成整数比较, 避免 fractional LMUL 的整数除法截断
+   * (LMUL_X8 用「LMUL*8」表示, mf8 就是 1, 直接 /8 会变成 0)。 */
+  return SEW_BITS[bin_sew] * 8u > LMUL_X8[bin_lmul] * elen;
+}
+
+/* VLMAX = LMUL * VLEN / SEW */
 static size_t vlmax_of(unsigned bin_sew, unsigned bin_lmul)
 {
-  static const unsigned sew_w[8]  = { 8, 16, 32, 64, 0, 0, 0, 0 };      /* vsew: 1xx 保留 */
-  static const unsigned lmul8[8]  = { 8, 16, 32, 64, 0, 1, 2, 4 };      /* LMUL*8, 同上索引 */
-  if (sew_w[bin_sew] == 0 || lmul8[bin_lmul] == 0) return VLEN / 8;     /* 保留编码, 不该走到 */
-  return (size_t)((unsigned)VLEN * lmul8[bin_lmul] / (8u * sew_w[bin_sew]));
+  if (SEW_BITS[bin_sew] == 0 || LMUL_X8[bin_lmul] == 0) return VLEN / 8;   /* 保留编码, 不该走到 */
+  return (size_t)((unsigned)VLEN * LMUL_X8[bin_lmul] / (8u * SEW_BITS[bin_sew]));
 }
 
 /* 按当前 vlmul 发射 vdot.vv (硬规则 4: .word, 不用 .insn) */
@@ -247,12 +263,23 @@ static int case_typed(const struct cell *c, size_t avl, int do_res)
   unsigned long vlc = rd_vl();
   size_t vmax = vlmax_of(c->sew, c->lmul);
 
-  /* 自检 1: 助记符写进去的 vtype 必须真是我们指定的编码。
-   * 若包装函数/汇编器把 e16,mf8 悄悄变成 e8,m1, 这里立刻暴露。 */
-  int enc_ok = (vill_of(vt) == 0) && (vsew_of(vt) == c->sew) && (vlmul_of(vt) == c->lmul);
+  /* SEW > LMUL*ELEN 的组合是 reserved, 硬件可以置 vill (v-spec.adoc:325/330)。
+   * 香山确实置了: vtype 变成 0x8000000000000000, 低 15 位全清, vl 归零。
+   * 对这类格子, "vtype 回读等于写入值" 是错的期望 —— 期望应该是"vill 置位且其余位清 0"。 */
+  const int unsupported = sew_lmul_unsupported(c->sew, c->lmul);
 
-  /* 自检 2: vl <= VLMAX 且 vl <= AVL (规范 §6.3) */
-  int vl_ok = (vlc <= (unsigned long)vmax) && ((size_t)vlc <= avl) && (vl <= vmax);
+  /* 自检 1a (可支持组合): 助记符写进去的 vtype 必须真是我们指定的编码。
+   *   若包装函数/汇编器把 e16,mf4 悄悄变成 e8,m1, 这里立刻暴露。
+   * 自检 1b (unsupported 组合): 必须 vill=1, 且规范要求其余 XLEN-1 位清 0。 */
+  int enc_ok = unsupported
+    ? (vill_of(vt) == 1 && (vt & 0x7fffffffffffffffull) == 0ull)
+    : (vill_of(vt) == 0 && vsew_of(vt) == c->sew && vlmul_of(vt) == c->lmul);
+
+  /* 自检 2: 可支持组合要求 vl <= VLMAX 且 vl <= AVL (规范 §6.3);
+   *         unsupported 组合置 vill 时规范要求 vl 同时清 0。 */
+  int vl_ok = unsupported
+    ? (vlc == 0)
+    : ((vlc <= (unsigned long)vmax) && ((size_t)vlc <= avl) && (vl <= vmax));
 
   if (!c->expect_trap && do_res)
     asm volatile("vmv.v.i v3, 0");            /* 清 vd, 便于确认是 vdot 写的 */
@@ -267,8 +294,10 @@ static int case_typed(const struct cell *c, size_t avl, int do_res)
   if (!ok) g_fails++;
 
   if (!enc_ok)
-    printf("           !! vtype 回读不符: 期望 vsew=%u vlmul=%u, 读回 vsew=%lu vlmul=%lu vill=%d\n",
-           c->sew, c->lmul, (unsigned long)vsew_of(vt), (unsigned long)vlmul_of(vt), vill_of(vt));
+    printf("           !! vtype 回读不符 (%s): 期望 vsew=%u vlmul=%u, 读回 vsew=%lu vlmul=%lu vill=%d vtype=0x%016lx\n",
+           unsupported ? "unsupported 组合应置 vill" : "可支持组合应保持编码",
+           c->sew, c->lmul, (unsigned long)vsew_of(vt), (unsigned long)vlmul_of(vt),
+           vill_of(vt), vt);
   if (!vl_ok)
     printf("           !! vl 越界: vl=%lu VLMAX=%d avl=%d\n",
            vlc, (int)vmax, (int)avl);

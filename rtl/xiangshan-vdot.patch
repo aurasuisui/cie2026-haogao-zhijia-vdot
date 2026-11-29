@@ -1,5 +1,5 @@
 diff --git a/src/main/scala/xiangshan/backend/decode/VecDecoder.scala b/src/main/scala/xiangshan/backend/decode/VecDecoder.scala
-index 3764191..af1497a 100644
+index 3764191..c295432 100644
 --- a/src/main/scala/xiangshan/backend/decode/VecDecoder.scala
 +++ b/src/main/scala/xiangshan/backend/decode/VecDecoder.scala
 @@ -185,8 +185,16 @@ case class VST(src2: BitPat, fuOp: BitPat, strided: Boolean = false, indexed: Bo
@@ -20,7 +20,7 @@ index 3764191..af1497a 100644
  
      VMINU_VV        -> OPIVV(FuType.vialuF, VialuFixType.vminu_vv, T, F, F),
 diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala b/src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala
-index 75dd676..abdebba 100644
+index 75dd676..99a0e48 100644
 --- a/src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala
 +++ b/src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala
 @@ -6,8 +6,8 @@ import chisel3.util._
@@ -34,7 +34,7 @@ index 75dd676..abdebba 100644
  import xiangshan.backend.fu.vector.Utils.VecDataToMaskDataVec
  import xiangshan.backend.fu.vector.utils.VecDataSplitModule
  import xiangshan.backend.fu.{FuConfig, FuType}
-@@ -355,9 +355,48 @@ class VIAluFix(cfg: FuConfig)(implicit p: Parameters) extends VecPipedFuncUnit(c
+@@ -355,9 +355,56 @@ class VIAluFix(cfg: FuConfig)(implicit p: Parameters) extends VecPipedFuncUnit(c
    mgtu.io.in.vd := Mux(dstMask && !outVecCtrl.isOpMask, mgu.io.out.vd, outVd)
    mgtu.io.in.vl := outVl
  
@@ -81,8 +81,16 @@ index 75dd676..abdebba 100644
 +  io.out.bits.res.data := Mux(outVstartGeVl, outOldVd,
 +    Mux(outIsVdot, outVdotVd, Mux(dstMask, mgtu.io.out.vd, mgu.io.out.vd)))
 +  io.out.bits.res.vxsat.get := Mux(outVstartGeVl || outIsVdot, false.B, (outVxsatReal & mgu.io.out.active).orR)
++  /* vdot's illegal condition depends only on vtype, never on vl, so it must NOT be
++   * masked by outVstartGeVl. Concretely: an illegal vtype (vill = 1, or vsew/vlmul
++   * outside e8/m1) makes the preceding vsetvl clear vl to 0, which sets
++   * outVstartGeVl = (0 >= 0) = true and used to swallow the exception entirely.
++   * The mgu illegal keeps its original guard: that one is the upstream
++   * "no elements to work on, so nothing to report" semantic shared by every
++   * other vector ALU instruction.
++   */
 +  io.out.bits.ctrl.exceptionVec.get(ExceptionNO.illegalInstr) :=
-+    (mgu.io.out.illegal || outIsVdotIllegal) && !outVstartGeVl
++    (mgu.io.out.illegal && !outVstartGeVl) || outIsVdotIllegal
  
    // util function
    def splitMask(maskIn: UInt, sew: SewOH): Vec[UInt] = {

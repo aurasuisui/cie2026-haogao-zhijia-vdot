@@ -65,10 +65,10 @@ index 2bcb6aae..a4c0e63d 100644
    ARITH(SUB, SIGNED)
  }
 diff --git a/src/isa/riscv64/instr/rvv/vcompute_impl.c b/src/isa/riscv64/instr/rvv/vcompute_impl.c
-index 4017901a..390198e7 100644
+index 4017901a..c6717031 100644
 --- a/src/isa/riscv64/instr/rvv/vcompute_impl.c
 +++ b/src/isa/riscv64/instr/rvv/vcompute_impl.c
-@@ -1848,6 +1848,64 @@ void float_reduction_computing(Decode *s) {
+@@ -1848,6 +1848,72 @@ void float_reduction_computing(Decode *s) {
    vstart->val = 0;
  }
  
@@ -93,12 +93,15 @@ index 4017901a..390198e7 100644
 + * ------------------------------------------------------------------------ */
 +void vector_dot_instr(Decode *s) {
 +  require_vector(true); // mstatus.VS != 0 && vtype.vill == 0
++  require_vm(s);        // vm == 0 && vd == v0 is illegal
 +  if (vtype->vsew != 0 || vtype->vlmul != 0 || vl->val > VLEN / 8) {
 +    longjmp_exception(EX_II); // only e8 / m1 / vl <= 16 are defined
 +  }
 +
 +  if (vstart->val < vl->val) {
 +    const int vlout = ((int)vl->val + 3) / 4; // number of produced e32 elements
++    uint32_t out_elem[4] = {0};
++    bool out_wr[4] = {false, false, false, false};
 +    for (int i = 0; i < VLEN / 32; i++) {     // e32 / m1 => 4 destination elements
 +      if ((uint64_t)(i * 4) < vstart->val) {
 +        continue; // suppressed by vstart: keep the old vd element
@@ -120,8 +123,13 @@ index 4017901a..390198e7 100644
 +        }
 +        elem = acc;
 +      }
-+      rtlreg_t res = (uint32_t)elem;
-+      set_vreg(id_dest->reg, i, res, 2, 0, 1); // e32 element i
++      out_elem[i] = (uint32_t)elem;
++      out_wr[i] = true;
++    }
++    for (int i = 0; i < VLEN / 32; i++) {
++      if (out_wr[i]) {
++        set_vreg(id_dest->reg, i, out_elem[i], 2, 0, 1); // e32 element i
++      }
 +    }
 +  }
 +

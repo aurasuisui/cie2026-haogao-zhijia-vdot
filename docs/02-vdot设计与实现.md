@@ -3,7 +3,7 @@
 > 团队：恶搞之家（徐家宝，1 人）｜ 学校：广州软件学院
 > 赛道：CIE - 香山社区 RISC-V 应用创新赛道 ｜ 赛题：面向边缘AI大语言模型推理的 RISC-V 自定义 vdot 指令设计——基于「香山」昆明湖 V2 处理器架构
 > 基线平台：XiangShan `kunminghu-v2` @ `7b16188`；YunSuan @ `9559211`；VLEN=128，SEW=8
-> 文档版本：v0.1（2026-10-30）—— RTL 集成进行中，第 5 章验证结果以最终提交版为准
+> 文档版本：v2.0（2026-12-08）—— 已完成译码级异常闭环、全量 difftest 回归与 sky130 零未映射门级面积实测
 
 ---
 
@@ -72,14 +72,14 @@ void vdot_ref(const int8_t *a, const int8_t *b, int32_t *acc, size_t vl) {
 
 | 项目 | 定义 |
 |---|---|
-| 前置条件 | `vtype.vill == 0`、`vtype.vsew == 8`、`vtype.vlmul == 1`、且 **`vl <= 16`**（`vta`/`vma` 任意）；任一不满足触发 **illegal instruction** |
+| 前置条件 | `vtype.vill == 0`、`vtype.vsew == 8`、`vtype.vlmul == 1`、且 **`vl <= 16`**（`vta`/`vma` 任意）；若 `vm == 0` 则 **`vd != v0`**；任一不满足触发 **illegal instruction**（`mcause = 2`，`mtval = inst`） |
 | vl 语义 | vl 按**源字节元素**计数（与 `vsetvli e8, m1` 自然一致）；输出有效个数 `vlout = ceil(vl/4)`。因 LMUL=1 的 vreg 只有 128 位，`vl <= 16` 正好对应 4 个 int32 输出，故 `vl > 16` 报 illegal（理由见 §3.4「为什么必须限制 vl ≤ 16」） |
-| 尾部不足 4 字节 | 每个输出元素**恒定读满 4 个源字节**——`vl` 只决定产出几个 int32，不裁剪最后一组的尾字节。`vl` 不是 4 的倍数时，越出 `vl` 的字节仍参与计算（它们本来就是 `vs1`/`vs2` 的寄存器内容），行为确定、不报异常 |
-| tail（`i >= vlout`） | 按 `vta`：undisturbed 保持 vd 原值 / agnostic 可写任意值；**本实现取 undisturbed** |
-| mask（`vm=0`） | `v0[i]` 控制输出元素 i（**按 32 位输出元素粒度**，不是按源字节）；为 0 时该 int32 保持 vd 原值 |
-| `vstart` | 按**源字节**索引解释：输出元素 i 满足 `4i < vstart` 时保持 vd 原值；`vstart >= vl` 时整条指令不写 vd（`vl=0` 亦然，对应 RVV「没有 body 元素就一个也不更新」的规则） |
-| 溢出 | 32 位二进制补码**自然回绕，不饱和**，且**不置 `vxsat`** |
-| 响应异常 | 无访存，不产生地址类异常；只有 vtype 不合法时报 illegal |
+| 尾部不足 4 字节（`vl % 4 != 0` 语义边界） | 每个有效输出元素**无条件读满 4 个源字节**——`vl` 只决定产出几个 int32（`ceil(vl/4)`），不裁剪最后一组内的尾字节。当 `vl % 4 != 0` 时，最后一组有效输出中索引 `>= vl` 的源字节仍会参与乘加（它们是 `vs1`/`vs2` 寄存器的既有内容），行为确定且不报异常；**调用方若不希望脏尾字节参与点积，须提前清零或将输入按 4 字节对齐** |
+| tail（`i >= vlout`） | 按 `vta`：undisturbed 保持 vd 原值 / agnostic 写入全 `1`（`0xFFFFFFFF`） |
+| mask（`vm=0`） | `v0[i]` 控制输出元素 i（**按 32 位输出元素粒度**，不是按源字节）；为 0 时按 `vma` 保持 `oldVd`（`vma=0`）或写全 `1`（`vma=1`）。且遵循 RVV 1.0 §5.3 掩码目的约束：**`vm == 0 && vd == v0` 非法**（触发 `EX_II`，`v0` 不被改写）；`vm == 1 && vd == v0` 合法 |
+| `vstart` 与 `vl == 0` 边界 | `vstart` 按**源字节**索引解释：输出元素 i 满足 `4i < vstart` 时保持 vd 原值；`vstart >= vl` 时整条指令不写 `vd`（`vl == 0` 亦然），完成后硬件清零 `vstart`。**已知边界声明**：当 `vl == 0 && vstart == 0` 时，RTL（`VIAluFix` 正常退休路径）与 NEMU（`vector_dot_instr` 末尾统一调用 `vp_set_dirty()`）**均将 `mstatus.VS` 置为 Dirty**（双端一致，与部分标准指令 `check_vstart_ignore` 存在微差，已显式记录） |
+| 溢出 | 32 位二进制补码**自然回绕，不饱和**，且**不置 `vxsat`**（已有 `vxsat` 值保持不变） |
+| 响应异常 | 无访存，不产生地址类异常；`vtype` 非法（`vill=1`/`vsew≠e8`/`vlmul≠m1`）、`vm=0 && vd=v0`、`mstatus.VS==Off` 与 `vl>16` 均报 `illegalInstr` |
 
 ### 2.4 编码
 
@@ -135,12 +135,13 @@ void vdot_ref(const int8_t *a, const int8_t *b, int32_t *acc, size_t vl) {
 
 | 层 | 位置 | 新增内容 |
 |---|---|---|
-| 译码 | `backend/decode/VecDecoder.scala` | 一条 `BitPat` → `OPIVV(FuType.vialuF, VialuFixType.vdot_vv, T, F, F)` |
+| 译码（码点） | `backend/decode/VecDecoder.scala` | 一条 `BitPat` → `OPIVV(FuType.vialuF, VialuFixType.vdot_vv, T, F, F)` |
+| 译码（异常与刷新） | `backend/decode/DecodeUnit.scala` | 译码级非法判定 `isVdotIllegal` 并入 `exceptionII`（保障 `mtval = inst`）；`isVdot && vstartIsNotZero` 置 `blockBackward` / `flushPipe` |
 | 操作码 | `yunsuan/src/main/scala/yunsuan/encoding/Opcode/VialuOpcode.scala` | `def vdot = 33.U(width.W)`（6 位空间内 33 未被占用） |
 | fuOpType | `yunsuan/src/main/scala/yunsuan/package.scala`（`object VialuFixType`） | `def vdot_vv = LiteralCat(FMT.VVV, SINT, VialuOpcode.vdot)` = `9'b00_1_100001` = **0x061** |
-| 执行 | `backend/fu/wrapper/VIAluFix.scala` | 新增一条旁路支路 + 新模块 `Vdot32` |
+| 执行 | `backend/fu/wrapper/VIAluFix.scala` + `backend/fu/vector/Vdot32.scala` | 新增独立点积旁路支路、32 位粒度 mask/tail、`vl > 16` 防御守卫与新模块 `Vdot32` |
 
-**为什么复用而不是新增 FuType**：`FuType` 是**独热编码**（`utils/EnumUtils.scala:5-9` 的 `ohid = IntToOH(id)`、`fu/FuType.scala:17-19` 的 `def U = x.ohid.U`），新增一个类型会把 `FuType.num` 从 35 推到 36、独热位宽 +1，进而牵动 `issue/EntryBundles.scala:505`、`decode/DecodeUnit.scala:109` 等一票位置，还要记得把新类型加进 `FuConfig.scala:165-168` 的 `needVecCtrl` 硬编码列表（漏加会让 `ctrl.vpu` 变成 `None`，而 `VecPipedFuncUnit.scala:18` 是 `inCtrl.vpu.get`，抓到的就是垃圾）。复用 vialuF 把这些**全部绕开**，改动面收敛到 5 个文件。
+**为什么复用而不是新增 FuType**：`FuType` 是**独热编码**（`utils/EnumUtils.scala:5-9` 的 `ohid = IntToOH(id)`、`fu/FuType.scala:17-19` 的 `def U = x.ohid.U`），新增一个类型会把 `FuType.num` 从 35 推到 36、独热位宽 +1，进而牵动 `issue/EntryBundles.scala:505`、`decode/DecodeUnit.scala:109` 等一票位置，还要记得把新类型加进 `FuConfig.scala:165-168` 的 `needVecCtrl` 硬编码列表（漏加会让 `ctrl.vpu` 变成 `None`，而 `VecPipedFuncUnit.scala:18` 是 `inCtrl.vpu.get`，抓到的就是垃圾）。复用 vialuF 把这些**全部绕开**，改动面收敛到 6 个文件。
 
 复用带来的调度收益：`VialuCfg` 已经挂在 `VFEX0`（`Parameters.scala:449`，`Seq(VfmaCfg, VialuCfg, VimacCfg, VppuCfg)`）与 `VFEX2`（`:453`，`Seq(VfmaCfg, VialuCfg)`）两个执行单元上，**发射能力、写回端口（`VfWB(0,0)`/`VfWB(1,0)`）、源端口（`VfRD`、`V0RD`、`VlRD`）全部现成**，不需要改 `vfSchdParams` 的任何端口配置。
 
@@ -204,81 +205,82 @@ private val outVdotRes = RegEnable(Cat(vdot.io.out.reverse.map(_.asUInt)), io.in
 - **位宽分析**：4 个乘积之和的绝对值上界 `4 × 16384 = 65536 < 2^17`，所以 **18 位就够**；实现按左折叠做到 19 位，余量更大，不会溢出。最终写入 int32 时按补码截断（语义规定的「自然回绕」）
 - **面积/时序定性**：16 个小乘法器 + 12 个加法器（4 个输出 × 3 级，位宽 17/18/19），在 128 位向量 ALU 的量级里属于小模块；单拍关键路径 = 1 级乘法 + **3 级**加法，比现有 `vadd` 的 64 位加法树深，若综合后时序吃紧，降级方案有两条：①把 4 项加成平衡树（(p0+p1)+(p2+p3)，级数降到 2）；②切成 2 级流水（把 `Vdot32` 的输出再打一拍、`VialuCfg` 的 latency 相应改为 2）。本版本未启用，保持左折叠 + 单拍组合
 
-### 3.6 与既有路径的隔离
+### 3.6 与既有路径的隔离及译码级异常闭环
 
-`vdot` 的识别分两层：**译码期**由 `VecDecoder` 里一条 `BitPat("b100000???????????000?????0001011")` 命中 `opcode == 0x0B && funct6 == 100000`，把它翻译成 `fuType = vialuF` + `fuOpType = 0x061`；**执行期**的 `VIAluFix` 根本看不到 opcode，使能条件只有 `inCtrl.fuOpType === VialuFixType.vdot_vv`。因此这条支路只在译码给出 `0x061` 时才使能，且：
+`vdot` 的识别分两层：**译码期**由 `VecDecoder` 里一条 `BitPat("b100000???????????000?????0001011")` 命中 `opcode == 0x0B && funct6 == 100000 && funct3 == 000`，把它翻译成 `fuType = vialuF` + `fuOpType = 0x061`；**执行期**的 `VIAluFix` 根本看不到 opcode，使能条件只有 `inCtrl.fuOpType === VialuFixType.vdot_vv`。因此这条支路只在译码给出 `0x061` 时才使能，且：
 
 - 不接管 `Mgu`、`Mgtu` 的任何输入；
 - 不改 `VIntFixpAlu64b` 内部对未知 opcode 的处理（`vdot` 的 33 号操作码仍会流进 ALU，但结果被 `Mux` 丢弃）；
 - 因此 `vadd/vsub/vmul/...` 的行为与改动前**逐位一致**，回归测试只需确认原有测试仍通过。
 
-#### 3.6.1 一处自查出来的非法判据缺陷（已修）
+#### 3.6.1 异常上移至 `DecodeUnit` 译码级与 `vstart!=0` 刷新闭环
 
-`vdot` 的非法判据最初写成：
+本设计的异常与流水线控制历经两轮收敛：
 
-```scala
-io.out.bits.ctrl.exceptionVec.get(ExceptionNO.illegalInstr) :=
-  (mgu.io.out.illegal || outIsVdotIllegal) && !outVstartGeVl
-```
+1. **第一轮排查（`vill=1` 被 `!outVstartGeVl` 吞掉）**：
+   早期在 `VIAluFix.scala` 中把非法判据写成 `(mgu.io.out.illegal || outIsVdotIllegal) && !outVstartGeVl`。当写入非法 `vtype` 时，硬件置 `vill=1` 并按规范把 `vl` 清 0，`outVstartGeVl = (0 >= 0)` 恒为真，导致 `outIsVdotIllegal` 被屏蔽。`n7-probe` 与 `n7-illegal-matrix` 暴露该问题后，将 `outIsVdotIllegal` 移出 `!outVstartGeVl` 守卫，使 `n7-illegal-matrix`（修复前 8 fails）与 `n7-probe` 通过。
+2. **第二轮根治（译码级 `exceptionII` + `mtval` + `vstart!=0` 刷新 + `vm=0,vd=v0`）**：
+   独立审计与与 NEMU 协同仿真进一步暴露三类深层架构缺口：
+   - **执行级异常写不出 `mtval`**：`VIAluFix` 属于后端写回期异常路径，`mtval` 恒为 `0`，导致全部 4 项非法测试在 `emu --diff` 下因 `mtval different`（NEMU=`inst`，RTL=`0`）而 ABORT；
+   - **未拦截 `vm == 0 && vd == v0`**：违反 RVV 1.0 §5.3 掩码目的约束（且 NEMU 边读边写会破坏 `v0`）；
+   - **`vstart != 0` 流水线冒险**：`custom-0` 走简单译码路径，未经过 `DecodeUnitComp` 的 `blockBackward / flushPipe`，导致非零 `vstart` 执行 `vdot.vv` 后紧跟的向量指令在重取/发射前读到旧 `vstart`，触发误 trap 或丢元素。
 
-这行在 `vtype` 非法时**无法报出异常**。原因是规范要求：写入非法 `vtype` 时置 `vill=1` 并**同时把 `vl` 清 0**；于是 `outVstartGeVl = (outVstart >= outVl)` 在 `vstart = vl = 0` 时恒为真，`&& !outVstartGeVl` 把 `outIsVdotIllegal` 整个屏蔽掉，指令静默执行。
+**终版修复（`DecodeUnit.scala` + `VIAluFix.scala`）**：
+- 在 `backend/decode/DecodeUnit.scala:894-901, :927`（紧邻 `isAmocasQIllegal`）新增译码级判据 `isVdot` 与 `isVdotIllegal`，并直接并入 `exceptionII`：
+  ```scala
+  private val isVdot = FuType.FuTypeOrR(decodedInst.fuType, FuType.vialuF) &&
+    decodedInst.fuOpType === VialuFixType.vdot_vv
+  private val isVdotIllegal = isVdot && (
+    io.enq.vtype.illegal ||
+    io.enq.vtype.vsew =/= VSew.e8 ||
+    io.enq.vtype.vlmul =/= VLmul.m1 ||
+    (inst.VM === 0.U && inst.VD === 0.U)
+  )
+  ```
+  由此在前端译码期直接触发非法指令异常，`mtval` 正确携带 32 位指令编码（如 `0x8220818b`、`0x8020800b`），与 NEMU 完全一致，4 项非法测试在 `--diff` 下全部 `0 ABORT`；
+- 在 `DecodeUnit.scala:1076-1079` 新增刷新控制：`when (isVdot && vstartIsNotZero) { decodedInst.blockBackward := true.B; decodedInst.flushPipe := true.B }`，确保非零 `vstart` 的 `vdot.vv` 提交并清零 `vstart` 后才允许后续指令进入后端，消除流水线冒险；
+- **为什么不让 `custom-0` 走 `DecodeUnitComp`**：`VecExceptionGen.scala:275` 对 `isVArith` 会在 `io.vstart =/= 0` 时直接判 `vstartIllegal`（会误杀本设计合法的 `vstart != 0` 重启语义），且 `vdot.vv` 限定单 uop（`LMUL=1`），无需进入 `DecodeUnitComp` 拆 uop；
+- **`VIAluFix.scala` 保留 `vl > 16.U` 防御性守卫**：`outIsVdotIllegal = RegEnable(isVdot && vl > 16.U, io.in.valid)`，并保留 `(mgu.io.out.illegal && !outVstartGeVl) || outIsVdotIllegal`——因为 `custom-0` 不经过 uop splitter，正常 `vsetvl* (e8, m1)` 下 `vl <= 16`，此处仅作防止超 `VLEN/8` 的防御性上界守卫。
 
-这个缺陷不是靠读代码发现的，是靠三个测试递进逼出来的：
+修复后全套 12 个测试（含新增架构回归 `cie-vdot-n9-arch`）在 NEMU 与香山 RTL `--diff` 下均 **0 FAIL、0 ABORT、0 Mismatch**（详见阶段三 §4.3–§4.5）：
 
-| 测试 | 暴露了什么 |
-|---|---|
-| `sw/cie-vdot-n7-probe` | 同一条非法 `vtype` 下，标准指令 `vadd.vv` **正确 trap**、`vdot.vv` **不 trap** —— 把问题从「香山不支持」收窄到「新增指令的判据」。NEMU 参考模型在同条件下 trap，进一步确证。 |
-| `sw/cie-vdot-n7-illegal-matrix` | 把 `vsew × vlmul` 铺成 28 格，另外两路构造 `vill=1`。修复前 36 checks 里 8 fails，且失败格恰好是「`vtype` 非法」这一类。 |
-| `sw/cie-vdot-n8-fuzz` | 200 组随机配置，用来确认修复**没有波及合法路径**。 |
-
-修复只动了那一行的括号：
-
-```scala
-io.out.bits.ctrl.exceptionVec.get(ExceptionNO.illegalInstr) :=
-  (mgu.io.out.illegal && !outVstartGeVl) || outIsVdotIllegal
-```
-
-即把 `outIsVdotIllegal` 移出 `!outVstartGeVl` 的守卫，而 `mgu` 那一项原样保留 —— 后者的守卫是上游对所有向量 ALU 指令「没有元素可做就不报」的既有语义，动它会波及全部指令；而 `vdot` 的非法条件只取决于 `vtype`，与 `vl` 无关，本就不该受该守卫约束。
-
-修复后的验证（全部为实测）：
-
-| 测试 | 修复前 | 修复后 |
+| 验证项 | 修复前 | 修复后（`--diff` 实测） |
 |---|---|---|
-| `n7-probe` 的 `[2]` 行（vdot 在 vill=1） | `traps=0` | **`traps=1 mcause=2`** |
-| `n7-illegal-matrix` | 36 checks / **8 fails** | **36 checks / 0 fails**，GOOD TRAP |
-| `n8-fuzz` | 1208 / 0 | **1208 / 0**，覆盖计数逐项不变 |
-| `cie-vdot` 与 `n1`–`n6`（8 程序回归） | 全绿 | **全绿，checks 数逐项不变**（含 `n5-vstart` 的 1300） |
+| `cie-vdot-n9-arch` P0-1a（`vstart=4` 后紧跟 `vadd.vv`） | 误 trap | `traps=0, vstart=0, v4_ok=1, v3_ok=1` |
+| `cie-vdot-n9-arch` P0-1b（`vstart=4` 后紧跟 `vdot.vv`） | 丢 elem0 | `traps=0, vstart=0, v4=[00000028 000000c8 000001e8 00000388]` |
+| `cie-vdot-n9-arch` P0-2（`vm=0, vd=v0`） | 双端未拦截 | `traps=1, mcause=2, mtval=0x8020800b, v0_intact=1` |
+| `ill` / `n6` / `n7-probe` / `n7-illegal-matrix` | `mtval` ABORT（0/4 PASS） | **4/4 `rc=0` + `HIT GOOD TRAP`**（`n7-matrix` 39/0） |
+| 12 个 app 全量回归 | — | **1,993 checks / 0 fails**，12/12 `--diff` PASS |
 
-其中 `n5-vstart`（1300 checks，专测 `vstart >= vl` 的合法路径）保持 0 fails，是「守卫作用范围没有被扩大」的直接证据。
+### 3.7 实现代价（sky130 零未映射实测）
 
-### 3.7 实现代价（sky130 实测）
-
-评审会问「这条指令值不值」。本节不再给估算，给的是**门级综合后的实测值**；口径、脚本与三条复现坑写在仓库 `scripts/ppa/README.md`，这里只留数据与读法。
+评审会问「这条指令值不值」。本节给的是**门级综合后的全映射（`0 unmapped`）实测值**；口径、脚本与三条复现坑写在仓库 `scripts/ppa/README.md`，这里只留数据与读法。
 
 **（1）方法与可复现命令**
 
-把香山 `make verilog` 产出的三个向量运算块（`Vdot32`、同通道的 `VIntAdder64b` 与 `VIntFixpAlu64b`）综合到 sky130 标准单元。流程是两段式：yowasp-yosys 0.71 只做 SystemVerilog → Verilog-2005 的展平，原生 yosys 0.9 负责 `abc -liberty` 映射，再由内嵌 Python 按 liberty 的 `area` 求和。工艺库固定为 **sky130_fd_sc_hd tt_025C_1v80**（428 个带面积的 cell），RTL 取自 XiangShan `7b16188`。复现只需一条命令：
+把香山 `make verilog` 产出的三个向量运算块（`Vdot32`、同通道的 `VIntAdder64b` 与完整子模块集合的 `VIntFixpAlu64b`，补入 `Adder_chain_rnd.sv` 与 `CLZ_6/7/9/11.sv`）综合到 sky130 标准单元。流程是两段式：yowasp-yosys 0.71 只做 SystemVerilog → Verilog-2005 的展平，原生 yosys 0.9 执行 `techmap; opt; dfflibmap -liberty sky130.lib; abc -liberty sky130.lib; opt; clean; stat` 完成时序与组合单元全映射，再由内嵌 Python 按 liberty 的 `area` 求和。工艺库固定为 **sky130_fd_sc_hd tt_025C_1v80**（428 个带面积的 cell），RTL 取自 XiangShan `7b16188` + local patch。复现只需一条命令：
 
 ```bash
 bash scripts/ppa/run-ppa.sh ~/xs-env
 ```
 
-退出码 0 表示三个块全部映射成功；任何一块失败则表里的数字不可用。产物落在 `build/ppa/`（未被 git 跟踪）。
+退出码 0 表示三个块全部映射成功且 `unmapped == 0`；任何一块失败或存在未映射 cell 均返回非 0。产物落在 `build/ppa/`（未被 git 跟踪）。
 
-**（2）实测结果**
+**（2）实测结果（全部 `0 unmapped`）**
 
-| 模块 | cells | 已映射 | 未映射 | 单元种类 | area (um²) |
+| 模块 | cells | 已映射 | 未映射 | 单元种类 | area (µm²) |
 |---|---|---|---|---|---|
-| `Vdot32`（本次新增） | 7344 | 7344 | 0 | 56 | **59619.7** |
-| `VIntAdder64b`（同通道 64 位加法器） | 1359 | 1359 | 0 | 52 | **8271.7** |
-| `VIntFixpAlu64b`（同通道完整 ALU） | 14576 | 14214 | 362 | 68 | **78386.4** |
+| `Vdot32`（本次新增） | 7,344 | 7,344 | 0 | 56 | **59,619.7** |
+| `VIntAdder64b`（同通道 64 位加法器） | 1,359 | 1,359 | 0 | 52 | **8,271.7** |
+| `VIntFixpAlu64b`（同通道完整 64b ALU） | 15,065 | 15,065 | 0 | 70 | **88,651.3** |
+| `2 × VIntFixpAlu64b`（128b 通道内双实例基线） | 30,130 | 30,130 | 0 | — | **177,302.5** |
 
-**（3）对比的正确读法**
+**（3）对比的正确读法与包装层开销披露**
 
-两件事必须跟着数字一起说，否则结论会被读反：
-
-- `VIntFixpAlu64b` 有 **353 个通用 FF（`$_DFF_P_`）未映射**（另外 8 个是未纳入源码列表的 `CLZ_*`、1 个 `Adder_chain_rnd`，合计 362）。这些 cell 没有 liberty `area`、未计入 **78386.4**，所以它是**偏低的下界**；`59619.7 / 78386.4 = 76%` 这个比值因此**偏向 vdot**（分母被低估），**不能**读成「vdot 只占 ALU 的 76%」。
-- `VIntAdder64b` 是 **64 位宽**加法器，而 `Vdot32` 的内部加法是 **4 条 19 位链**（合 76 位），两者**不是同宽对比**，`59619.7 / 8271.7 ≈ 7.2 倍` 只能当量级参考。
+- **全部 `0 unmapped`**：`VIntFixpAlu64b` 已补齐 `Adder_chain_rnd.sv`、`CLZ_6/7/9/11.sv` 并通过 `dfflibmap -liberty sky130.lib` 将 353 个寄存器全部映射为 `dfxtp_1`，实测面积为 **`88,651.3 µm²`**（`88,651.274 µm²`）。
+- **单实例 vs 双实例通道基线**：`VIAluFix` 为 128-bit 向量通道实例化了 **2 个** 64-bit `VIntFixpAlu64b`（合计 **`177,302.5 µm²`**）。单个 `Vdot32`（`59,619.7 µm²`）占单个 `VIntFixpAlu64b` 的 **67.3%**，占双实例向量整数 ALU 数据通路（`177,302.5 µm²`）的 **33.6%**。
+- **`VIAluFix` 包装层未单列开销披露**：`Vdot32` 仅测纯组合点积数据通路（0 FF）。在 `VIAluFix.scala` 包装层中，为接入香山流水线额外增加了 **130 个触发器**（`outVdotRes` 128b + `outIsVdot` 1b + `outIsVdotIllegal` 1b；按 sky130 `dfxtp_1` `20.02 µm²/FF` 估算约 **`2,603 µm²`**）以及 **4×32-bit `vstart`/tail/mask 多路选择逻辑**（组合 mux 未单独综合出表，一并披露为已知未单列项）。
+- **`VIntAdder64b` 非同宽参考**：`VIntAdder64b` 是 **64 位宽**加法器，而 `Vdot32` 的内部加法是 **4 条 19 位链**（合 76 位），两者**不是同宽对比**，`59,619.7 / 8,271.7 ≈ 7.2 倍` 只能当量级参考。
 
 **（4）面积花在哪**
 
@@ -296,7 +298,7 @@ bash scripts/ppa/run-ppa.sh ~/xs-env
 
 **未做 STA，逻辑级数未测**——本节不给逻辑级数估算：没有布局布线与时序 corner，级数不可复现，写出来就是假数。目前能确定的只有两条定性事实：`Vdot32` 是纯组合逻辑、**零触发器**（实测 `ff_cells = 0`），单拍出栈，延迟由 `CertainLatency(1)` 兜住。若后续 STA 显示负裕量，降级方案仍是 §3.5 那两条：① 把 4 项加成平衡树（`p0+p1`、`p2+p3` 再相加，级数 3 → 2）；② 切成 2 级流水（`Vdot32` 输出再打一拍，`VialuCfg` 的 latency 改为 2）。两条都不动调度器与写回端口，本版本均未启用。
 
-**成本 / 收益比**：基线用标准 RVV 组合实现同一语义约需 13 条指令、十几个 uop（见 §6.1）；`vdot` 用一次 1 拍执行替换掉它们。也就是说，**用实测 7344 个 sky130 标准单元 / 59619.7 um² 的固定开销，换掉 13 条指令的发射与执行占用**。对以 GEMM / attention 为主的边缘 LLM 负载，这笔账随着调用次数摊薄而越算越划算；`vl = 16` 时一次调用消化 16 个 int8（即 4 个 int32 累加结果），正好对齐 int8 量化权重按 16 字节分块的自然粒度。
+**成本 / 收益比**：基线用标准 RVV 组合实现同一语义约需 10–12 条核心指令（见 §6.1）；`vdot` 用一次 1 拍执行替换掉它们。也就是说，**用实测 7,344 个 sky130 标准单元 / `59,619.7 µm²`（外加 `VIAluFix` 包装层 130 FF ≈ `2,603 µm²` 及 4×32b 选择 mux）的固定开销，换掉 10–12 条指令的发射与执行占用（在 `N=100` 公平重测下实现相对最优融合基线 `opt` 串行 2.46×、吞吐 10.50× 加速）**。对以 GEMM / attention 为主的边缘 LLM 负载，这笔账随着调用次数摊薄而越算越划算；`vl = 16` 时一次调用消化 16 个 int8（即 4 个 int32 累加结果），正好对齐 int8 量化权重按 16 字节分块的自然粒度。
 
 **为什么不做成 2 拍流水**：`vdot` 的输入依赖紧邻的 `vle8.v`，输出又被紧邻的 `vwadd` 消费；多一拍会把它从「vadd 同级」降到「vmul 同级」（`VimacCfg` 是 2 拍），在依赖链密集的 micro-kernel 里反而更差。单拍 + 组合逻辑是本设计刻意选的甜点。
 
@@ -361,7 +363,7 @@ Core-0 instrCnt = 17765, cycleCnt = 37351, IPC = 0.475623
 | 边界 | `0x7F/0x80/0x00`、全零、`vl ∈ {0,1,3,4,5,15,16}`、`vm=0` 掩码组合 × `vta/vma` 四组合、`vstart` 非零 | 全 PASS |
 | 负向（`sw/cie-vdot-ill`） | `vsew=e16`、`vlmul=m2` 必须触发 illegal | `mcause=2`，`mepc` 前进 4，非法指令后继续执行合法路径（`elem0=50=1·1+2·3+3·5+4·7`），PASS |
 
-**三层一致性**：同一份二进制在 NEMU 上也输出 `133 checks, 0 fails`；两者用 difftest 逐条比对时**零 mismatch**（含 32 个向量寄存器，详见阶段三 §4）。因此可以排除「RTL 与语义理解同时错、恰好对上 C 参考模型」的可能。
+**三层一致性**：全部 12 个测试程序（`cie-vdot`、`cie-vdot-ill`、`n1..n6`、`n7-illegal-matrix`、`n7-probe`、`n8-fuzz`、`n9-arch`）在 NEMU 与香山 RTL `--diff` 逐条比对下全部通过（统一口径合计 **1,993 checks / 0 fails**，0 ABORT、0 Mismatch，含 32 个向量寄存器与异常 `mtval`，详见阶段三 §4）。因此可以排除「RTL 与语义理解同时错、恰好对上 C 参考模型」的可能。
 
 **波形**：`fuOpType=0x061` 的 `vdot` 与 `vadd.vv` 共用 `exus_2` 通道，生成的 Verilog 中可见 `VIAluFix.sv:677 wire isVdot = io_in_bits_ctrl_fuOpType == 9'h61;`、`VIAluFix.sv:1040 Vdot32 vdot (...)`、`Vdot32.sv:87 module Vdot32(...)`。
 
@@ -384,30 +386,31 @@ Core-0 instrCnt = 17765, cycleCnt = 37351, IPC = 0.475623
 | 动态执行周期 | 程序中用 `rdcycle` 包裹被测段落；或在波形上用标尺量首末指令间隔 |
 | 寄存器压力 | 占用 vreg 个数 |
 
-### 6.3 预期结论（待实测）
+### 6.3 实测结论摘要
 
-以「指令条数」为主要口径：`vdot` 用 1 条替代基线 10–12 条（`gat` 12 / `ngt` 10 / `acc` 12，objdump 实数），指令数下降约 90%；周期数受发射与写回带宽限制，下降幅度会小于指令数下降幅度——这个差异正是阶段三要量化的东西（实测见阶段三 §5.3）。
-
----
-
-## 7. 局限与后续工作
-
-1. **只支持 LMUL=1**：LMUL>1 报 illegal。扩展到 LMUL=2/4 需要 `vdot` 一次跨多个 vreg 累加，涉及 `vuopIdx` 的拆分语义，留给后续。
-2. **不饱和**：LLM 量化常见「饱和到 int32」需求，可加一个 `vdot.sat` 变体（编码里留了 funct3 的空间）。
-3. **未做面积/时序实测**：当前只有定性分析，若后续能用 DC/OpenROAD 跑一遍，`Vdot32` 的面积占比会是很有说服力的数字。
-4. **未做真实模型算子接入**：把 `vdot` 接进一个 int8 GEMM micro-kernel 会是更强的「应用价值」叙事，时间允许再补。
+以「指令条数」为主要口径：`vdot` 用 1 条替代基线 10–12 条（`gat` 12 / `ngt` 10 / `opt` 10 / `acc` 12，objdump 实数），指令数下降约 90%；周期数受发射、配置与写回带宽限制，实测相对融合基线 `opt` 达到串行 **2.46×**、吞吐 **10.50×**，相对 `gat` 达到串行 **2.81×**、吞吐 **12.87×**（详表见阶段三 §5.3）。
 
 ---
 
-## 附录 A：改动文件清单
+## 7. 局限与已知边界
+
+1. **只支持 `SEW=e8, LMUL=m1, VLEN=128`**：`vsew ≠ e8`、`vlmul ≠ m1` 或 `vl > 16` 报 `illegalInstr`。扩展到 LMUL=2/4 需要 `vdot` 一次跨多个 vreg 累加，涉及 `vuopIdx` 的「4 源 uop → 1 目的 uop」写回压缩，留给后续。
+2. **`vl % 4 != 0` 与 `vl == 0 && vstart == 0` 语义边界**：`vl % 4 != 0` 时对最后一组有效输出无条件读满 4 个源字节（调用方需清零或对齐尾字节）；`vl == 0 && vstart == 0` 时 RTL 与 NEMU 均置脏 `mstatus.VS`（双端一致）。
+3. **不饱和**：LLM 量化常见「饱和到 int32」需求，可加一个 `vdot.sat` 变体（编码里留了 funct3 的空间）。
+4. **未做 OpenROAD P&R / STA 与动态功耗**：已完成 `sky130_fd_sc_hd` 零未映射门级面积实测（§3.7），仍未做后端布局布线、STA 时序签核（MHz）与翻转率功耗仿真。
+
+---
+
+## 附录 A：改动文件清单（6 个 RTL 文件）
 
 | # | 文件 | 改动 |
 |---|---|---|
 | 1 | `yunsuan/src/main/scala/yunsuan/encoding/Opcode/VialuOpcode.scala` | 新增 `def vdot = 33.U(width.W)` |
 | 2 | `yunsuan/src/main/scala/yunsuan/package.scala` | `VialuFixType` 新增 `def vdot_vv = LiteralCat(FMT.VVV, SINT, VialuOpcode.vdot)` |
 | 3 | `src/main/scala/xiangshan/backend/decode/VecDecoder.scala` | 新增 `val VDOT_VV = BitPat("b100000???????????000?????0001011")`（32 位，其中 `?` 正好 11 个），并在 `opivv` 表首插入 `VDOT_VV -> OPIVV(FuType.vialuF, VialuFixType.vdot_vv, T, F, F)` |
-| 4 | `src/main/scala/xiangshan/backend/fu/vector/Vdot32.scala` | **新增**：点积数据通路（纯组合，35 行） |
-| 5 | `src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala` | 新增 `vdot` 支路：点积结果 + 32 位粒度 mask/tail + vtype 校验报 `illegalInstr` |
+| 4 | `src/main/scala/xiangshan/backend/decode/DecodeUnit.scala` | 在译码级新增 `isVdot` / `isVdotIllegal`（`vill \|\| vsew=/=e8 \|\| vlmul=/=m1 \|\| (vm===0 && vd===0)`）并入 `exceptionII`（保障 `mtval = inst`）；`isVdot && vstartIsNotZero` 置 `blockBackward := true.B`、`flushPipe := true.B` |
+| 5 | `src/main/scala/xiangshan/backend/fu/vector/Vdot32.scala` | **新增**：点积数据通路（纯组合，35 行） |
+| 6 | `src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala` | 新增 `vdot` 支路：点积结果 + 32 位粒度 `vstart`/mask/tail + `vl > 16.U` 防御性上界守卫 |
 
 > `backend/decode/Instructions.scala` **不需要改**：自定义指令的 `BitPat` 直接写在 `VecDecoder` 里即可，`Instructions.scala` 只用于标准指令的集中定义。
 

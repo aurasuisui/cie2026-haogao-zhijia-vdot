@@ -13,7 +13,7 @@
 
 | 文件 | 作用 |
 |---|---|
-| `xiangshan-vdot.patch` | 对 `XiangShan` 的两处补丁：`backend/decode/VecDecoder.scala`（译码表项）、`backend/fu/wrapper/VIAluFix.scala`（数据通路接入 + 掩码/尾元素/前置条件） |
+| `xiangshan-vdot.patch` | 对 `XiangShan` 的三处补丁：`backend/decode/DecodeUnit.scala`（译码级非法判据并入 `exceptionII` 携带 `mtval` + `vstart!=0` 置 `blockBackward/flushPipe`）、`backend/decode/VecDecoder.scala`（译码表项）、`backend/fu/wrapper/VIAluFix.scala`（数据通路接入 + 32 位粒度掩码/尾元素 + `vl > 16.U` 防御守卫） |
 | `yunsuan-vdot.patch` | 对子模块 `yunsuan` 的两处补丁：`encoding/Opcode/VialuOpcode.scala`（新 opcode 33）、`package.scala`（`VialuFixType.vdot_vv = 0x061`） |
 | `new/src/main/scala/xiangshan/backend/fu/vector/Vdot32.scala` | 新增模块：4 路 `sext8 × sext8 → 32 位` 点积树 |
 
@@ -52,10 +52,10 @@ vdot.vv vd, vs2, vs1        # vd.e32[i] = Σ_{k=0..3} sext8(vs2[4i+k]) * sext8(v
 汇编写法（GNU as 无法用 `.insn r` 生成任何带 `vN` 操作数的自定义指令，必须整条写死）：
 
 ```asm
-.insn 0x8220818b        # 或 .word 0x8220818b
+.word 0x8220818b        # 或 .insn 0x8220818b
 ```
 
-## 前置条件
+## 前置条件与语义边界
 
-`vill = 0`、`vsew = e8`、`vlmul = m1`、`vl ≤ 16`；任一不满足则触发 `illegalInstr` 异常。
-`vl` 按**源字节**计数，输出元素个数为 `ceil(vl/4)`；`vm = 0` 时第 `i` 个输出元素由 `v0[i]` 控制。
+`vill = 0`、`vsew = e8`、`vlmul = m1`、`vl ≤ 16`，且 `vm = 0` 时 `vd ≠ v0`；不满足 `vtype` 或 `vm=0 && vd=v0` 时在 `DecodeUnit.scala` 译码级触发 `illegalInstr`（`mtval` 携带指令编码），`VIAluFix.scala` 保留 `vl > 16.U` 防御性上界守卫。
+`vl` 按**源字节**计数，输出元素个数为 `ceil(vl/4)`；`vm = 0` 时第 `i` 个输出元素由 `v0[i]` 控制。当 `vl % 4 != 0` 时对最后一组有效输出无条件读满 4 个源字节（调用方须提前清零或对齐尾字节）；`vl == 0 && vstart == 0` 时 RTL 与 NEMU 均置脏 `mstatus.VS`。

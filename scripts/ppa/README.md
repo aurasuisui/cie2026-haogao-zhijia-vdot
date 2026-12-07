@@ -16,7 +16,7 @@ bash scripts/ppa/fetch-lib.sh
 bash scripts/ppa/run-ppa.sh ~/xs-env        # 参数可省，默认 $HOME/xs-env
 ```
 
-退出码：三个块全部映射成功 = 0；任何一块失败 = 非 0（此时表里的数字不可用）。
+退出码：三个块全部映射成功且 `unmapped == 0` 时返回 0；任何一块失败或存在未映射 cell 返回非 0（此时表里的数字不可用）。
 产物全部落在 `build/ppa/`（`build/` 未被 git 跟踪，不会被误提交）：
 
 | 文件 | 内容 |
@@ -33,7 +33,7 @@ bash scripts/ppa/run-ppa.sh ~/xs-env        # 参数可省，默认 $HOME/xs-env
 | 段 | 工具 | 干什么 | 为什么非它不可 |
 |---|---|---|---|
 | 1 | **yowasp-yosys 0.71**（pip，WASM） | 读 firtool 的 SV → `flatten` → 写 Verilog-2005 | 原生 yosys 0.9 读不了 firtool 1.62 的 SV |
-| 2 | **原生 yosys 0.9**（apt，`/usr/bin/yosys`） | `techmap; opt; abc -liberty sky130.lib; opt; clean; stat` | WASM 版的 ABC 静默失效 |
+| 2 | **原生 yosys 0.9**（apt，`/usr/bin/yosys`） | `techmap; opt; dfflibmap -liberty sky130.lib; abc -liberty sky130.lib; opt; clean; stat` | WASM 版的 ABC 静默失效 |
 | 3 | **python3**（内嵌在 `run-ppa.sh` 的 heredoc 里） | 解析 `stat` 与 liberty，算面积 | — |
 
 工艺库：**sky130_fd_sc_hd tt_025C_1v80**（428 个 cell 带 `area`），
@@ -76,23 +76,22 @@ WASM 沙箱里 `write_verilog /tmp/x.v` 报 `Can't open output file`。
 
 - **area = Σ(count(cell) × liberty.area(cell))**，只统计**真正映射到 sky130 的 cell**，单位 um²。
 - 没有 liberty `area` 的 cell（未映射的子模块、`$_DFF_P_` 这类通用 FF）
-  **不计入**，但在输出表的 `notes` 里逐个列出 —— 不允许悄悄算进面积。
+  **不计入**，在输出表的 `notes` 里逐个列出，且 `run-ppa.sh` 直接置失败返回非 0 —— 不允许悄悄算进面积或带病通过。
 - 口径固定为 `sky130_fd_sc_hd tt_025C_1v80`。换库、换 corner、换 yosys 版本，数字都不可比。
 - **只用于同工艺、同工具、同脚本下的相对比较**，不能外推绝对面积，更不能换算 MHz。
 
-### 本轮基线（2026-11-28，`build/rtl` 取自 XiangShan `7b16188`）
+### 本轮基线（2026-12-08，`build/rtl` 取自 XiangShan `7b16188` + local patch，全部 0 unmapped）
 
 | 模块 | cells | 已映射 | 未映射 | 单元种类 | area (um²) |
 |---|---|---|---|---|---|
-| `Vdot32` | 7344 | 7344 | 0 | 56 | **59619.7** |
-| `VIntAdder64b` | 1359 | 1359 | 0 | 52 | **8271.7** |
-| `VIntFixpAlu64b` | 14576 | 14214 | **362** | 68 | **78386.4** |
+| `Vdot32` | 7,344 | 7,344 | 0 | 56 | **59,619.7** |
+| `VIntAdder64b` | 1,359 | 1,359 | 0 | 52 | **8,271.7** |
+| `VIntFixpAlu64b` | 15,065 | 15,065 | 0 | 70 | **88,651.3** |
 
-读法（两条限制必须一起说）：
+读法（口径说明）：
 
-- `VIntFixpAlu64b` 那 362 个未映射 cell 里，**353 个是通用 FF（`$_DFF_P_`）**，它们没有 liberty `area`、不计入 78386.4，
-  所以它是**偏低的下界**；`59619.7 / 78386.4 = 76%` 这个比值**偏向 vdot**（分母被低估），
-  **不能**读成「vdot 只占 ALU 的 76%」。
+- 以上三模块均已补齐全部子模块（含 `Adder_chain_rnd.sv`、`CLZ_6/7/9/11.sv`）并通过 `dfflibmap -liberty sky130.lib` 完成时序单元映射，**`unmapped == 0`**。
+- 单个 `Vdot32`（`59,619.7 µm²`）占单个 `VIntFixpAlu64b`（`88,651.3 µm²`）的 **67.3%**，占通道内 2 个 `VIntFixpAlu64b` 合计面积（`177,302.5 µm²`）的 **33.6%**。
 - `VIntAdder64b` 是 **64 位宽**加法器，`Vdot32` 的内部加法是 **4 条 19 位链**（合 76 位），两者**不是同宽对比**，
   7.2 倍只能当量级参考。
 
@@ -100,26 +99,14 @@ WASM 沙箱里 `write_verilog /tmp/x.v` 报 `Can't open output file`。
 合计 30319 um²、占 **51%** —— ABC 把 4 条加法链的进位展开成了 XOR/XNOR/MAJ 结构，
 **面积主要在加法链的进位逻辑上，而非乘法器阵列**。
 
-## 5. 已知限制：CLZ_* 未纳入，VIntFixpAlu64b 有 362 个 cell 未映射
+## 5. 口径披露：2× VIntFixpAlu64b 与 VIAluFix 包装层开销
 
-`VIntFixpAlu64b` 展开后实例化了 `VIntMisc64b`，
-而 `VIntMisc64b` 里又实例化了 8 个 `CLZ_6/7/9/11` 和 1 个 `Adder_chain_rnd`。
-这些子模块**这一轮没有加进 read_verilog 的源码列表**，于是它们作为黑盒留在了 netlist 里：
+本脚本单独综合 `Vdot32`、`VIntAdder64b` 与 `VIntFixpAlu64b` 三个运算子模块；在将数值用于评估 `VIAluFix` 级开销时，必须同时计入以下两项结构事实：
 
-```
-362 unmapped = 353 × $_DFF_P_      （展开后的寄存器 / 通用 FF，未被 ABC 映射到 sky130）
-             +   8 × CLZ_6/7/9/11  （未纳入的 CLZ 子模块）
-             +   1 × Adder_chain_rnd
-```
-
-后果：
-
-1. `VIntFixpAlu64b` 的 **78386.4 um² 是偏低的下界**，不是完整面积；
-2. 与 `Vdot32` 的 76% 对比因此**偏向 vdot**（对手被低估了）；
-3. `$_DFF_P_` 那 353 个是时序元件，本来就不该走 `abc -liberty` 的组合理映射，
-   正确做法是换带 FF 的映射流程（如 `dfflibmap` + 相应 liberty），本轮未做。
-
-**这条限制必须跟着数字一起引用**，不能单独把 78386.4 拿去和别的东西比。
+1. **`VIAluFix` 内实际实例化 2 个 `VIntFixpAlu64b`**：
+   香山向量整数 ALU（`VIAluFix`）为 128-bit 向量通道配置了 2 个 64-bit `VIntFixpAlu64b` 实例，合计面积为 **`177,302.5 µm²`**（`2 × 88,651.274 µm² = 177,302.548 µm²`）。与 `Vdot32` 对比同通道基线时应明确标明对比基准是单实例还是双实例。
+2. **`Vdot32` 仅测组合点积数据通路，未包含 `VIAluFix` 包装层开销**：
+   `Vdot32` 为纯组合逻辑（0 FF），而在 `VIAluFix.scala` 包装层中，为接入香山向量发射/写回流水线额外增加了 **130 个寄存器**（`outVdotRes` 128b + `outIsVdot` 1b + `outIsVdotIllegal` 1b；按 sky130 `dfxtp_1` `20.02 µm²/FF` 估算约 **`2,603 µm²`**）以及 **4×32-bit `vstart`/tail/mask 多路选择逻辑**（组合 mux 面积未单独出表，与 130 FF 一并作为已知未单列项披露）。
 
 ## 6. 不要用它说什么
 
@@ -128,7 +115,7 @@ WASM 沙箱里 `write_verilog /tmp/x.v` 报 `Can't open output file`。
 | "Vdot32 面积 59619.7 um²" （不带工艺/corner） | sky130 不是香山的目标工艺，这是同工艺相对量 |
 | "能跑到 X GHz" | 没有布局布线、没有 STA、没有 corner |
 | "功耗是 Y mW" | 没有翻转率，本轮完全没做功耗 |
-| "VIntFixpAlu64b 比 vdot 贵 31%" | 对手有 362 个 cell 没算进去，这个差值不成立 |
+| "`Vdot32` 面积就是 `vdot` 在 `VIAluFix` 中的全部增量开销" | `Vdot32` 仅含组合点积数据通路，未计 `VIAluFix.scala` 新增的 130 FF（约 2,603 um²）与 4×32-bit `vstart`/tail/mask 多路选择逻辑 |
 
 ## 7. 复现性
 

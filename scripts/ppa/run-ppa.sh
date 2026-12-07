@@ -43,7 +43,7 @@ main() {
     echo "         cd $XS_ENV/XiangShan && make verilog" >&2
     exit 2
   fi
-  for f in Vdot32.sv VIntAdder64b.sv VIntFixpAlu64b.sv VFixPoint64b.sv VIntMisc64b.sv; do
+  for f in Vdot32.sv VIntAdder64b.sv VIntFixpAlu64b.sv VFixPoint64b.sv VIntMisc64b.sv Adder_chain_rnd.sv CLZ_6.sv CLZ_7.sv CLZ_9.sv CLZ_11.sv; do
     if [ ! -f "$RTL/$f" ]; then
       echo "ERROR: missing $RTL/$f -- re-run 'make verilog' in $XS_ENV/XiangShan" >&2
       exit 2
@@ -85,7 +85,7 @@ main() {
     case "$top" in
       Vdot32)         srcs="$RTL/Vdot32.sv" ;;
       VIntAdder64b)   srcs="$RTL/VIntAdder64b.sv" ;;
-      VIntFixpAlu64b) srcs="$RTL/VFixPoint64b.sv $RTL/VIntAdder64b.sv $RTL/VIntMisc64b.sv $RTL/VIntFixpAlu64b.sv" ;;
+      VIntFixpAlu64b) srcs="$RTL/VFixPoint64b.sv $RTL/VIntAdder64b.sv $RTL/VIntMisc64b.sv $RTL/Adder_chain_rnd.sv $RTL/CLZ_6.sv $RTL/CLZ_7.sv $RTL/CLZ_9.sv $RTL/CLZ_11.sv $RTL/VIntFixpAlu64b.sv" ;;
     esac
     pre="pre_$top.v"
     log2="$OUT/$top.map.log"
@@ -108,7 +108,7 @@ main() {
     echo "  stage1 ok  $(wc -c < "$WORK/$pre") bytes -> $pre"
 
     # stage 2: native yosys does techmap + ABC. ABC in the WASM build is broken.
-    ( cd "$WORK" && yosys -p "read_verilog $pre; hierarchy -top $top; proc; opt; techmap; opt; abc -liberty sky130.lib; opt; clean; stat" ) \
+    ( cd "$WORK" && yosys -p "read_verilog $pre; hierarchy -top $top; proc; opt; techmap; opt; dfflibmap -liberty sky130.lib; abc -liberty sky130.lib; opt; clean; stat" ) \
       > "$log2" 2>&1
     tech_rc=$?
     if [ $tech_rc -ne 0 ]; then
@@ -234,12 +234,11 @@ for top, logp in specs:
     unmapped = {c: n for c, n in counts.items() if c not in areas}
     unknown = {c: n for c, n in unmapped.items() if not c.startswith("sky130_")}
     area = sum(areas[c] * n for c, n in mapped.items())
-    rows.append((top, total, declared, len(mapped), sum(unmapped.values()), area,
+    n_unmapped = sum(unmapped.values())
+    rows.append((top, total, declared, len(mapped), n_unmapped, area,
                  sum(unknown.values()), sorted(unmapped.items(), key=lambda kv: -kv[1])))
-    # Hard failures only. A cell that has no liberty area is reported, never
-    # silently folded into a number -- but it is not fatal: VIntFixpAlu64b is
-    # known to keep 362 such cells (see README "Known limitation").
-    if total == 0 or (total - sum(unmapped.values())) == 0:
+    # Hard failures: empty module, zero mapped cells, or any unmapped cell.
+    if total == 0 or (total - n_unmapped) == 0 or n_unmapped > 0:
         failed = True
 
 hdr = "%-16s %8s %8s %8s %10s %14s" % ("module", "cells", "mapped", "unmapped", "celltypes", "area_um2")
@@ -288,8 +287,7 @@ PY
 
   echo ""
   if [ $rc -eq 0 ]; then
-    echo "RESULT: OK -- 3/3 blocks mapped; area = sum of liberty areas over mapped cells"
-    echo "        (cells listed under 'notes' have no liberty area and are excluded)"
+    echo "RESULT: OK -- 3/3 blocks mapped (0 unmapped); area = sum of liberty areas over mapped cells"
   else
     echo "RESULT: FAILED -- artifacts kept in $OUT"
   fi

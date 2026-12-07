@@ -1,3 +1,57 @@
+diff --git a/src/main/scala/xiangshan/backend/decode/DecodeUnit.scala b/src/main/scala/xiangshan/backend/decode/DecodeUnit.scala
+index 2285d69..d85392b 100644
+--- a/src/main/scala/xiangshan/backend/decode/DecodeUnit.scala
++++ b/src/main/scala/xiangshan/backend/decode/DecodeUnit.scala
+@@ -31,10 +31,10 @@ import xiangshan.backend.fu.FuType
+ import xiangshan.backend.Bundles.{DecodedInst, DynInst, StaticInst}
+ import xiangshan.backend.decode.isa.PseudoInstructions
+ import xiangshan.backend.decode.isa.bitfield.{InstVType, OPCODE5Bit, XSInstBitFields}
+-import xiangshan.backend.fu.vector.Bundles.{VType, Vl}
++import xiangshan.backend.fu.vector.Bundles.{VLmul, VSew, VType, Vl}
+ import xiangshan.backend.fu.wrapper.CSRToDecode
+ import xiangshan.backend.decode.Zimop._
+-import yunsuan.{VfaluType, VfcvtType}
++import yunsuan.{VfaluType, VfcvtType, VialuFixType}
+ 
+ /**
+  * Abstract trait giving defaults and other relevant values to different Decode constants/
+@@ -891,6 +891,15 @@ class DecodeUnit(implicit p: Parameters) extends XSModule with DecodeUnitConstan
+   private val isAmocasQ = FuType.FuTypeOrR(decodedInst.fuType, FuType.mou) && decodedInst.fuOpType === LSUOpType.amocas_q
+   private val isAmocasQIllegal = isAmocasQ && (inst.RD(0) === 1.U || inst.RS2(0) === 1.U)
+ 
++  private val isVdot = FuType.FuTypeOrR(decodedInst.fuType, FuType.vialuF) &&
++    decodedInst.fuOpType === VialuFixType.vdot_vv
++  private val isVdotIllegal = isVdot && (
++    io.enq.vtype.illegal ||
++    io.enq.vtype.vsew =/= VSew.e8 ||
++    io.enq.vtype.vlmul =/= VLmul.m1 ||
++    (inst.VM === 0.U && inst.VD === 0.U)
++  )
++
+   private val exceptionII =
+     decodedInst.selImm === SelImm.INVALID_INSTR ||
+     io.fromCSR.illegalInst.sfenceVMA  && FuType.FuTypeOrR(decodedInst.fuType, FuType.fence) && decodedInst.fuOpType === FenceOpType.sfence  ||
+@@ -914,7 +923,8 @@ class DecodeUnit(implicit p: Parameters) extends XSModule with DecodeUnitConstan
+     (io.fromCSR.illegalInst.cboCF || !HasCMO.B) && (isCboClean || isCboFlush) ||
+     (io.fromCSR.illegalInst.cboI  || !HasCMO.B) && isCboInval ||
+     isAes64ks1iIllegal ||
+-    isAmocasQIllegal
++    isAmocasQIllegal ||
++    isVdotIllegal
+ 
+   private val exceptionVI =
+     io.fromCSR.virtualInst.sfenceVMA  && FuType.FuTypeOrR(decodedInst.fuType, FuType.fence) && decodedInst.fuOpType === FenceOpType.sfence ||
+@@ -1063,6 +1073,10 @@ class DecodeUnit(implicit p: Parameters) extends XSModule with DecodeUnitConstan
+   val isVma = vmaInsts.map(_ === inst.ALL).reduce(_ || _)
+   val emulIsFrac = Cat(~decodedInst.vpu.vlmul(2), decodedInst.vpu.vlmul(1, 0)) +& decodedInst.vpu.veew < 4.U +& decodedInst.vpu.vsew
+   val vstartIsNotZero = io.enq.vstart =/= 0.U
++  when (isVdot && vstartIsNotZero) {
++    decodedInst.blockBackward := true.B
++    decodedInst.flushPipe := true.B
++  }
+   decodedInst.vpu.isNarrow := isNarrow
+   decodedInst.vpu.isDstMask := isDstMask
+   decodedInst.vpu.isOpMask := isOpMask
 diff --git a/src/main/scala/xiangshan/backend/decode/VecDecoder.scala b/src/main/scala/xiangshan/backend/decode/VecDecoder.scala
 index 3764191..c295432 100644
 --- a/src/main/scala/xiangshan/backend/decode/VecDecoder.scala
@@ -20,21 +74,19 @@ index 3764191..c295432 100644
  
      VMINU_VV        -> OPIVV(FuType.vialuF, VialuFixType.vminu_vv, T, F, F),
 diff --git a/src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala b/src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala
-index 75dd676..99a0e48 100644
+index 75dd676..06f5ef5 100644
 --- a/src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala
 +++ b/src/main/scala/xiangshan/backend/fu/wrapper/VIAluFix.scala
-@@ -6,8 +6,8 @@ import chisel3.util._
- import chisel3.util.experimental.decode.{QMCMinimizer, TruthTable, decoder}
+@@ -7,7 +7,7 @@ import chisel3.util.experimental.decode.{QMCMinimizer, TruthTable, decoder}
  import utility.{DelayN, XSError}
  import xiangshan.XSCoreParamsKey
--import xiangshan.backend.fu.vector.Bundles.{VConfig, VSew}
+ import xiangshan.backend.fu.vector.Bundles.{VConfig, VSew}
 -import xiangshan.backend.fu.vector.{Mgu, Mgtu, VecPipedFuncUnit}
-+import xiangshan.backend.fu.vector.Bundles.{VConfig, VLmul, VSew}
 +import xiangshan.backend.fu.vector.{Mgu, Mgtu, VecPipedFuncUnit, Vdot32}
  import xiangshan.backend.fu.vector.Utils.VecDataToMaskDataVec
  import xiangshan.backend.fu.vector.utils.VecDataSplitModule
  import xiangshan.backend.fu.{FuConfig, FuType}
-@@ -355,9 +355,56 @@ class VIAluFix(cfg: FuConfig)(implicit p: Parameters) extends VecPipedFuncUnit(c
+@@ -355,9 +355,48 @@ class VIAluFix(cfg: FuConfig)(implicit p: Parameters) extends VecPipedFuncUnit(c
    mgtu.io.in.vd := Mux(dstMask && !outVecCtrl.isOpMask, mgu.io.out.vd, outVd)
    mgtu.io.in.vl := outVl
  
@@ -70,25 +122,17 @@ index 75dd676..99a0e48 100644
 +        Mux(!outSrcMask(i), Mux(outVecCtrl.vma, Fill(32, 1.U), oldElem), dotElem)))
 +  }).asUInt
 +
-+  // vdot is only defined for vtype.vsew = e8, vtype.vlmul = m1 and a single uop.
-+  // vl <= 16 (== VLEN / 8 == VLMAX for e8/m1) is unreachable through a conforming
-+  // vsetvli, it is kept as a defensive guard: with vl > 16 the uop splitter would
-+  // slice the instruction by 16 e8 bytes and the second uop would write vd at the
-+  // wrong byte offset, so such a request must not be executed.
-+  private val outIsVdotIllegal = RegEnable(
-+    isVdot && (vill || vsew =/= VSew.e8 || vlmul =/= VLmul.m1 || vl > 16.U), io.in.valid)
++  // vdot vtype/mask legality (vill || vsew =/= e8 || vlmul =/= m1 || (vm === 0 && vd === 0))
++  // is checked at decode in DecodeUnit.scala so illegalInstr carries the instruction mtval.
++  // custom-0 takes the simple single-uop decode path (never split by uop splitter);
++  // vl > 16 is kept only as a defensive upper-bound guard against VLEN/8 (VLMAX for e8/m1).
++  private val outIsVdotIllegal = RegEnable(isVdot && vl > 16.U, io.in.valid)
 +
 +  io.out.bits.res.data := Mux(outVstartGeVl, outOldVd,
 +    Mux(outIsVdot, outVdotVd, Mux(dstMask, mgtu.io.out.vd, mgu.io.out.vd)))
 +  io.out.bits.res.vxsat.get := Mux(outVstartGeVl || outIsVdot, false.B, (outVxsatReal & mgu.io.out.active).orR)
-+  /* vdot's illegal condition depends only on vtype, never on vl, so it must NOT be
-+   * masked by outVstartGeVl. Concretely: an illegal vtype (vill = 1, or vsew/vlmul
-+   * outside e8/m1) makes the preceding vsetvl clear vl to 0, which sets
-+   * outVstartGeVl = (0 >= 0) = true and used to swallow the exception entirely.
-+   * The mgu illegal keeps its original guard: that one is the upstream
-+   * "no elements to work on, so nothing to report" semantic shared by every
-+   * other vector ALU instruction.
-+   */
++  // Keep mgu's !outVstartGeVl guard for standard vector ALU instructions while
++  // letting the defensive outIsVdotIllegal upper-bound guard surface directly.
 +  io.out.bits.ctrl.exceptionVec.get(ExceptionNO.illegalInstr) :=
 +    (mgu.io.out.illegal && !outVstartGeVl) || outIsVdotIllegal
  

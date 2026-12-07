@@ -17,7 +17,11 @@ make -C $AM_HOME/apps/cie-vdot ARCH=riscv64-xs  # 产物 build/cie-vdot-riscv64-
 | `cie-vdot/` | 阶段二主测试：正数 / 负数 / 边界三组 + `vstart`/`vmask` 组合，133 checks | `emu -i .../cie-vdot-riscv64-xs.bin --no-diff -C 40000` |
 | `cie-vdot-ill/` | 负向测试：`vsew=e16` 必须触发 illegal instruction（自带 M-mode trap handler） | 同上 |
 | `cie-hello/` | 阶段一的 `hello xiangshan, I am xxx, IP` 程序（姓名与 IP 在 Makefile 里编译期注入）与本机实跑日志 | `emu -i .../cie-hello-riscv64-xs.bin --no-diff -C 40000` |
-| `cie-vdot-n1-pos/` … `n6-illegal/` | 六个分项测试（正数、负数、vl 扫描、mask/tail 矩阵、vstart 重启、非法指令），供 difftest 分组比对 | `emu -i ...bin -C 1500000 --diff=$NEMU_HOME/build/riscv64-nemu-interpreter-so` |
+| `cie-vdot-n1-pos/` … `n6-illegal/` | 六个分项测试（正数、负数、vl 扫描、mask/tail 矩阵、vstart 重启、非法指令）；`n1..n5` 内存哨兵均按 1 check/例统计 | `emu -i ...bin -C 1500000 --diff=$NEMU_HOME/build/riscv64-nemu-interpreter-so` |
+| `cie-vdot-n7-illegal-matrix/` | `vsew`×`vlmul` 4×7 全矩阵 + `vill=1` + 只读 `vtype` CSR 校验 + `vl<=16` 防御性断言 | 同上 |
+| `cie-vdot-n7-probe/` | `vill=1` 判别实验（标准 `vadd.vv` vs `vdot.vv`） | 同上 |
+| `cie-vdot-n8-fuzz/` | 200 组 LCG 随机配置对拍（含边界覆盖断言与 1 check/例 哨兵） | 同上 |
+| `cie-vdot-n9-arch/` | 架构不变量与 P0 回归（`vstart!=0` 冒险、`vm=0,vd=v0` 非法、`vm=1,vd=v0` 掩码生效、源目重叠、高寄存器、`mstatus.VS==Off`、`vxsat` 保持） | 同上 |
 
 ## 编译期开关（`cie-vdot-baseline` / `cie-vdot-perf` 的 Makefile）
 

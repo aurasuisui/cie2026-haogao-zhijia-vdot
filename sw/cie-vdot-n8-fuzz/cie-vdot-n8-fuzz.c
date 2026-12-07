@@ -63,8 +63,8 @@
 #define LCG_A 1664525u
 #define LCG_C 1013904223u
 
-static uint8_t VS1[VDB]   __attribute__((aligned(16)));   /* vs1 源 (v2) */
-static uint8_t VS2[VDB]   __attribute__((aligned(16)));   /* vs2 源 (v1) */
+static uint8_t VS1[VDB]   __attribute__((aligned(16)));   /* 源缓冲 A (装入 v2 作 vs2; 乘法可交换) */
+static uint8_t VS2[VDB]   __attribute__((aligned(16)));   /* 源缓冲 B (装入 v1 作 vs1; 乘法可交换) */
 static uint8_t OLD[NBYTE] __attribute__((aligned(16)));   /* vd 旧值 + 哨兵 */
 static uint8_t ACT[NBYTE] __attribute__((aligned(16)));   /* 执行后回读的 vd */
 static uint8_t REF[NBYTE] __attribute__((aligned(16)));   /* 黄金模型 */
@@ -190,8 +190,8 @@ static void run_dut(uint32_t vl, int vm, int vta, int vma, uint32_t vstart)
 {
   /* 装载阶段: 满 VLMAX 载入, 保证 16 个源字节 / v0 / v3 全部有定义 */
   (void)vset_e8(VLMAX, 1, 1);
-  asm volatile("vle8.v v1, (%0)" :: "r"(VS2) : "memory");   /* vs2 */
-  asm volatile("vle8.v v2, (%0)" :: "r"(VS1) : "memory");   /* vs1 */
+  asm volatile("vle8.v v1, (%0)" :: "r"(VS2) : "memory");   /* vs1 (= v1, 装入 VS2; 乘法可交换) */
+  asm volatile("vle8.v v2, (%0)" :: "r"(VS1) : "memory");   /* vs2 (= v2, 装入 VS1; 乘法可交换) */
   asm volatile("vle8.v v0, (%0)" :: "r"(MSKB) : "memory");  /* v0 掩码位图 */
   asm volatile("vle8.v v3, (%0)" :: "r"(OLD) : "memory");   /* vd 旧值 */
 

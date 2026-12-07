@@ -14,8 +14,8 @@
 
 #define VLMAX 16                 /* e8,m1 的 VLMAX */
 #define NBYTE 64                 /* 同时检查 v3 前 4 个 e32 元素之外的字节未被改写 */
-static uint8_t A[NBYTE]   __attribute__((aligned(16)));   /* vs1 源 (v2) */
-static uint8_t B[NBYTE]   __attribute__((aligned(16)));   /* vs2 源 (v1) */
+static uint8_t A[NBYTE]   __attribute__((aligned(16)));   /* vs2 源 (v2) */
+static uint8_t B[NBYTE]   __attribute__((aligned(16)));   /* vs1 源 (v1) */
 static uint8_t OLD[NBYTE] __attribute__((aligned(16)));   /* vd 旧值 */
 static uint8_t ACT[NBYTE] __attribute__((aligned(16)));   /* NEMU 执行后回读的 vd */
 static uint8_t REF[NBYTE] __attribute__((aligned(16)));   /* 黄金模型结果 */
@@ -97,8 +97,8 @@ static void run_nemu(size_t vl, int vm, int vta, int vma, uint32_t vstart)
   MSK[1] = (uint8_t)((g_mask >> 8) & 0xff);
 
   asm volatile("vsetvli x0, %0, e8, m1, ta, ma" : : "r"((long)VLMAX));   /* 满 VLMAX 装载 */
-  asm volatile("vle8.v v1, (%0)" : : "r"(B) : "memory");                 /* vs2 */
-  asm volatile("vle8.v v2, (%0)" : : "r"(A) : "memory");                 /* vs1 */
+  asm volatile("vle8.v v1, (%0)" : : "r"(B) : "memory");                 /* vs1 (v1) */
+  asm volatile("vle8.v v2, (%0)" : : "r"(A) : "memory");                 /* vs2 (v2) */
   asm volatile("vle8.v v0, (%0)" : : "r"(MSK) : "memory");               /* mask 位图 */
   asm volatile("vle8.v v3, (%0)" : : "r"(ACT) : "memory");               /* vd 旧值 */
 
@@ -128,9 +128,13 @@ static void check_case(const char *tag, size_t vl, int vm, int vta, int vma, uin
     uint32_t a = rd32(ACT, i), e = rd32(REF, i);
     if (a != e) { bad++; printf("  MISMATCH el%d act=%08x exp=%08x\n", i, a, e); }
   }
-  g_checks += NBYTE - 16;
-  for (int i = 16; i < NBYTE; i++) {
-    if (ACT[i] != OLD[i]) { bad++; printf("  CLOBBER byte%d act=%02x exp=%02x\n", i, ACT[i], OLD[i]); }
+  g_checks++;
+  {
+    int guard_bad = 0;
+    for (int i = 16; i < NBYTE; i++) {
+      if (ACT[i] != OLD[i]) { guard_bad++; printf("  CLOBBER byte%d act=%02x exp=%02x\n", i, ACT[i], OLD[i]); }
+    }
+    if (guard_bad) bad++;
   }
   g_fails += bad;
 

@@ -14,7 +14,7 @@
  *      vlmul 编码 101/110/111/000/001/010/011; 100 是保留编码, 同上。
  *      注意 mf8+e8 是 RVV 允许的 SEW/LMUL 组合 (LMUL >= SEWMIN/ELEN), vtype 写得进去,
  *      但本实现只支持 m1, 所以 vdot 必须 trap。
- *   C. vill=1: 三条构造路径 (保留 vsew 经 vsetvl 写入 / csrs 直接置 vtype[63] / 置保留高位)
+ *   C. vill=1: 保留 vsew 经 vsetvl 写入 / csrw vtype 只读 CSR 触发 illegal / 置保留高位
  *   D. vl>16: e8/m1 下 VLMAX=16, 按规范 AVL>=2*VLMAX 时 vl=VLMAX, 该分支不可达;
  *      写成显式注释 + 运行时断言 (防御性验证, 不是判据)
  *
@@ -410,8 +410,8 @@ int main(void)
     case_typed(&SWEEP[i], VLMAX_E8_M1, 0);
   }
 
-  /* ---------------- C. vill = 1 ---------------- */
-  printf("\n-- C. vill=1 (三条构造路径, 随后 vdot 必须 trap) --\n");
+  /* ---------------- C. vill = 1 与只读 CSR 校验 ---------------- */
+  printf("\n-- C. vill=1 与只读 vtype CSR 校验 --\n");
   {
     /* C1: 用 vsetvl 把保留 vsew 编码 (100) 写进 vtype -> 规范要求 vill=1 且 vtype 其余位清 0 */
     case_raw("C1 vsew=100(vsetvl)", VTYPE_VSEW(4), VLMAX_E8_M1, 1);
@@ -420,18 +420,20 @@ int main(void)
     case_raw("C2 vsetvl(0)=e8/m1", 0, VLMAX_E8_M1, 0);
     legal_result_case("C2");
 
-    /* C3: 先写一个合法 vtype, 再 csrs 单独把 vill 位立起来 (CSR 写不经过 vsetvl 合法性检查) */
+    /* C3: vtype (0xC21) 按 RVV 规范是只读 CSR, csrw vtype 本身必须触发 mcause=2 且保持原值 */
     asm volatile("vsetivli x0, 16, e8, m1, ta, ma");
-    wr_vtype(rd_vtype() | VTYPE_VILL);
-    if (vill_of(rd_vtype()) == 0) {
-      printf("SKIP vill: cannot construct (csrs vtype bit63 未生效, 读回 0x%016lx)\n", rd_vtype());
-      vill_skip = 1;
-    } else {
-      case_raw("C3 csrs vill=1", rd_vtype(), VLMAX_E8_M1, 1);
-
-      /* C4: vill 粘滞性: 再写一条合法 vtype 应清掉 vill, 之后 vdot 恢复合法 */
-      case_raw("C4 vill cleared", 0, VLMAX_E8_M1, 0);
-      legal_result_case("C4");
+    {
+      unsigned long orig_vt = rd_vtype();
+      uint64_t before = t_count;
+      wr_vtype(orig_vt | VTYPE_VILL);
+      int traps = (int)(t_count - before);
+      unsigned long after_vt = rd_vtype();
+      int ok = (traps == 1) && (t_cause == 2) && (after_vt == orig_vt);
+      g_checks++;
+      if (!ok) g_fails++;
+      printf("[matrix] %-24s vtype=0x%016lx expect=trap traps=%d mcause=%d  -> %s\n",
+             "C3 csrw vtype (RO CSR)", after_vt, traps, traps ? (int)t_cause : -1,
+             ok ? "PASS" : "FAIL");
     }
 
     /* C5: 保留高位 (XLEN-2:8) 非零也必须置 vill —— 只比 vsew/vlmul 是错的 (规范 §8) */
@@ -445,6 +447,10 @@ int main(void)
         vill_skip = 1;
       } else {
         case_raw("C5 reserved bit8", bad, VLMAX_E8_M1, 1);
+
+        /* C4: vill 粘滞性: 再写一条合法 vtype 应清掉 vill, 之后 vdot 恢复合法 */
+        case_raw("C4 vill cleared", 0, VLMAX_E8_M1, 0);
+        legal_result_case("C4");
       }
     }
   }

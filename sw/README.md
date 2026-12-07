@@ -44,3 +44,17 @@ Core 0: HIT GOOD TRAP at pc = 0x80000876
 - `nop` 是同骨架空循环，必须扣除；N=100 时它占 vdot 吞吐口径的 73%。
 
 实测结果与解释见 `docs/03-协同仿真与性能分析.md` §5.3–§5.4。
+
+## 一键回归脚本（`scripts/run-tests.sh`）
+
+```bash
+# 运行全部功能/非法/随机测试（不含 --diff）
+bash scripts/run-tests.sh ~/xs-env
+
+# 开启 NEMU difftest，或通过 --apps / APPS 运行子集
+bash scripts/run-tests.sh ~/xs-env --diff ~/xs-env/NEMU/build/riscv64-nemu-interpreter-so
+bash scripts/run-tests.sh ~/xs-env --diff ~/xs-env/NEMU/build/riscv64-nemu-interpreter-so --apps "cie-vdot-ill cie-vdot-n7-probe"
+```
+
+- 若 `$AM_HOME/apps/<app>` 缺失且 `sw/<app>` 存在，脚本会自动同步复制并编译；支持环境变量 `MAX_CYCLES`（默认 `1500000`）、`LOG_DIR`（默认 `/tmp/vdot-test-logs`）与 `APPS`。
+- 脚本严格校验 `emu` 退出码为 `0`、包含 `HIT GOOD TRAP` 且无 `ABORT` / `different at pc` / `Mismatch` / `BAD TRAP` / `FAIL` 关键字；任一用例失败或缺失均返回非 0 退出码。

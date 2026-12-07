@@ -6,7 +6,7 @@
  *   输出  out[i] = sum_{k=0..3} sext8(A[4i+k]) * sext8(B[4i+k]),  i = 0..3
  *   32 位补码回绕，不饱和。测试口径：vl=16 / SEW=e8 / LMUL=1 / 无掩码。
  *
- * 三个版本（都是"有经验的 RVV 程序员"会写出的实现，均无标量乘加）：
+ * 四个版本（都是"有经验的 RVV 程序员"会写出的实现，均无标量乘加）：
  *
  *   gat  "两级 shift-add + vrgather"：                     核心 12 条
  *        vwmul.vv      (e8m1  -> e16m2) 16 个 int16 乘积
@@ -18,6 +18,13 @@
  *   ngt  "同上但不用 gather"：                            核心 10 条
  *        结果仍在 lane 0/4/8/12，vse32.v 整组 16 个字存回暂存,
  *        再由标量取 4 个 word 写 out（多了 4 次标量 lw，少一条 vrgather）。
+ *
+ *   opt  "e16,m2 融合扩展+第一级加法 + vrgather"：        核心 10 条
+ *        vwmul.vv      (e8m1  -> e16m2) 16 个 int16 乘积
+ *        vslidedown.vi (e16m2, offset=1)
+ *        vwadd.vv      (e16m2 -> e32m4) 符号扩展与第一级加法融合
+ *        vslidedown.vi + vadd.vv (e32m4, offset=2)
+ *        vrgather.vv + vse32.v
  *
  *   acc  "vwadd.wv 逐列累加"（不用 gather）：             核心 12 条
  *        vwmul.vv 得到 p16；
@@ -49,6 +56,9 @@
 #ifndef USE_VWADD_WV
 #define USE_VWADD_WV 1
 #endif
+#ifndef BENCH_THRU
+#define BENCH_THRU 1
+#endif
 #ifndef VDOT_REF
 #define VDOT_REF 0
 #endif
@@ -59,11 +69,22 @@
 /* ---------------- 数据 ---------------- */
 static uint8_t  A[VL]  __attribute__((aligned(16)));
 static uint8_t  B[VL]  __attribute__((aligned(16)));
-static int32_t  T1[VL] __attribute__((aligned(16)));   /* 整组存回暂存 */
+static int32_t  T1[4][VL] __attribute__((aligned(64))); /* 独立暂存槽，避免 bench_thru 伪串行 */
 static int32_t  OUT[VL]__attribute__((aligned(16)));   /* 输出（不相关版本用不同槽） */
 static int32_t  R[4];
 
 static volatile int mask0 = 0;      /* 恒 0，防止编译器把依赖链折掉 */
+
+static inline int32_t *t1_slot(const int32_t *out)
+{
+    uintptr_t base = (uintptr_t)OUT;
+    uintptr_t addr = (uintptr_t)out;
+    if (addr >= base && addr < base + sizeof(OUT)) {
+        size_t slot = (size_t)((addr - base) >> 4);
+        if (slot < 4) return T1[slot];
+    }
+    return T1[0];
+}
 
 /* ---------------- 标量参考模型 ---------------- */
 static int32_t sext8(uint8_t x) { return (int32_t)(int8_t)x; }
@@ -121,6 +142,7 @@ static void dot_gat(const uint8_t *a, const uint8_t *b, int32_t *out)
  * ========================================================================== */
 static void dot_ngt(const uint8_t *a, const uint8_t *b, int32_t *out)
 {
+    int32_t *t1 = t1_slot(out);
     asm volatile(
         "vsetivli   t0,16,e8,m1,ta,ma\n\t"       /* 1  */
         "vle8.v     v1,(%0)\n\t"
@@ -135,8 +157,30 @@ static void dot_ngt(const uint8_t *a, const uint8_t *b, int32_t *out)
         "vslidedown.vi v12,v16,2\n\t"            /* 9  */
         "vadd.vv    v8,v16,v12\n\t"              /* 10 */
         "vse32.v    v8,(%2)\n\t"                 /* 11 整组 16 个字存回 */
-        : : "r"(a), "r"(b), "r"(T1) : "t0", "memory");
-    out[0] = T1[0]; out[1] = T1[4]; out[2] = T1[8]; out[3] = T1[12];
+        : : "r"(a), "r"(b), "r"(t1) : "t0", "memory");
+    out[0] = t1[0]; out[1] = t1[4]; out[2] = t1[8]; out[3] = t1[12];
+}
+
+/* ==========================================================================
+ *  opt: e16,m2 融合符号扩展与第 1 级加法 + vrgather   （核心 10 条）
+ * ========================================================================== */
+static void dot_opt(const uint8_t *a, const uint8_t *b, int32_t *out)
+{
+    asm volatile(
+        "vsetivli   t0,16,e8,m1,ta,ma\n\t"       /* 1  vtype: e8/m1          */
+        "vle8.v     v1,(%0)\n\t"                 /*    A[0..15]              */
+        "vle8.v     v2,(%1)\n\t"                 /*    B[0..15]              */
+        "vwmul.vv   v4,v1,v2\n\t"                /* 2  p16 (e16m2)           */
+        "vsetivli   t0,16,e16,m2,ta,ma\n\t"      /* 3  vtype: e16/m2         */
+        "vslidedown.vi v6,v4,1\n\t"              /* 4  v6[j] = p16[j+1]      */
+        "vwadd.vv   v8,v4,v6\n\t"                /* 5  s32[j] = p16[j]+p16[j+1] (e32m4) */
+        "vsetivli   t0,16,e32,m4,ta,ma\n\t"      /* 6  vtype: e32/m4         */
+        "vslidedown.vi v12,v8,2\n\t"             /* 7  v12[j] = s32[j+2]     */
+        "vadd.vv    v8,v8,v12\n\t"               /* 8  t[j] = s32[j]+s32[j+2]*/
+        "vrgather.vv v20,v8,v24\n\t"             /* 9  取 lane 0/4/8/12 -> 0..3 */
+        "vsetivli   t0,4,e32,m1,ta,ma\n\t"       /* 10 vtype: e32/m1, vl=4   */
+        "vse32.v    v20,(%2)\n\t"
+        : : "r"(a), "r"(b), "r"(out) : "t0", "memory");
 }
 
 /* ==========================================================================
@@ -146,6 +190,7 @@ static void dot_ngt(const uint8_t *a, const uint8_t *b, int32_t *out)
 #if USE_VWADD_WV
 static void dot_acc(const uint8_t *a, const uint8_t *b, int32_t *out)
 {
+    int32_t *t1 = t1_slot(out);
     asm volatile(
         "vsetivli   t0,16,e8,m1,ta,ma\n\t"       /* 1  */
         "vle8.v     v1,(%0)\n\t"
@@ -162,8 +207,8 @@ static void dot_acc(const uint8_t *a, const uint8_t *b, int32_t *out)
         "vwadd.wv   v16,v6,v8\n\t"               /* 11 acc1 = acc0 + sext(p+3) k=3 */
         "vsetivli   t0,16,e32,m4,ta,ma\n\t"      /* 12 */
         "vse32.v    v16,(%2)\n\t"
-        : : "r"(a), "r"(b), "r"(T1) : "t0", "memory");
-    out[0] = T1[0]; out[1] = T1[4]; out[2] = T1[8]; out[3] = T1[12];
+        : : "r"(a), "r"(b), "r"(t1) : "t0", "memory");
+    out[0] = t1[0]; out[1] = t1[4]; out[2] = t1[8]; out[3] = t1[12];
 }
 #endif
 
@@ -279,6 +324,7 @@ static void dump_all(void)
         dump4("ref ", R);
         dot_gat(A, B, t); dump4("gat ", t);
         dot_ngt(A, B, t); dump4("ngt ", t);
+        dot_opt(A, B, t); dump4("opt ", t);
 #if USE_VWADD_WV
         dot_acc(A, B, t); dump4("acc ", t);
 #endif
@@ -377,6 +423,19 @@ int main(void)
         int gT = 0, nT = 0;   /* 只测延迟：thru 被裁掉 */
 #endif
         printf("[B] N=%d nop=%d gat=%d,%d ngt=%d,%d\n", n, nul, gL, gT, nL, nT);
+    }
+
+    /* ---- e16,m2 融合基线（只用 NEMU 也支持的指令）---- */
+    ok &= check_variant(dot_opt, "opt");
+    for (j = 0; j < nn; j++) {
+        int n = NSEED[j];
+        int oL = (int)bench_ser(dot_opt, n, OUT);
+#if BENCH_THRU
+        int oT = (int)bench_thru(dot_opt, n, OUT);
+#else
+        int oT = 0;
+#endif
+        printf("[BO] N=%d opt=%d,%d\n", n, oL, oT);
     }
 
 #if USE_VWADD_WV
